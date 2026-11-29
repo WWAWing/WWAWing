@@ -7273,6 +7273,19 @@ font-weight: bold;
             this.evalCalcWwaNodeGenerator.evalWwaNode(userFunc);
         }
     }
+    public setPlayerDirection(dir: Direction): void {
+        this._player.setDir(dir);
+    }
+    public getItemCount(param: {type: "all"} | {type: "specific", itemId: number} = {type: "all"}): number {
+        const filterFunction: ((item: number) => boolean) | undefined =
+            param.type === "all" ? (item) => item !== 0 :
+            param.type === "specific" ? (item) => item === param.itemId :
+            undefined;
+        if (!filterFunction) {
+            throw new TypeError(`getItemCount に 不正な type パラメータが指定されました: ${param.type}`);
+        }
+        return this._player.getCopyOfItemBox().filter(filterFunction).length;
+    }
 };
 
 var isCopyRightClick = false;

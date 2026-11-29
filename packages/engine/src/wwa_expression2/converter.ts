@@ -279,6 +279,8 @@ function convertCallExpression(node: Acorn.CallExpression): Wwa.WWANode  {
     case "POP":
     case "SHIFT":
     case "UNSHIFT":
+    case "ITEM_COUNT":
+    case "ITEM_COUNT_ALL":
       return execSystemDefinedFunctionCall(node.arguments, functionName);
     default:
       return {
@@ -420,6 +422,7 @@ function convertAssignmentExpression(node: Acorn.AssignmentExpression): Wwa.WWAN
           left.name === "LP" ||
           left.name === "SORT_A" ||
           left.name === "SORT_B" ||
+          left.name === "ITEM_COUNT_ALL" ||
           left.name === "undefined"
         ) {
           throw new Error("このシンボルには代入できません");
@@ -427,8 +430,14 @@ function convertAssignmentExpression(node: Acorn.AssignmentExpression): Wwa.WWAN
         if (left.name === "AT_TOTAL") {
           throw new Error(`"装備品込みの攻撃力(AT_TOTAL)への代入はできません。"`);
         }
+        if (left.name === "AT_ITEMS") {
+          throw new Error(`"装備品攻撃力(AT_ITEMS)への代入はできません。"`);
+        }
         if (left.name === "DF_TOTAL") {
           throw new Error(`"装備品込みの防御力(DF_TOTAL)への代入はできません。"`);
+        }
+        if (left.name === "DF_ITEMS") {
+          throw new Error(`"装備品防御力(DF_ITEMS)への代入はできません。"`);
         }
         if (left.name === "ENEMY_HP" || left.name === "ENEMY_AT" || left.name === "ENEMY_DF" || left.name === "ENEMY_GD") {
           throw new Error("敵ステータス (ENEMY_HP, ENEMY_AT, ENEMY_DF, ENEMY_GD) への代入はできません。");
@@ -590,8 +599,10 @@ function convertIdentifer(node: Acorn.Identifier): Wwa.Symbol | Wwa.Literal {
     case "HPMAX":
     case "AT":
     case "AT_TOTAL":
+    case "AT_ITEMS":
     case "DF":
     case "DF_TOTAL":
+    case "DF_ITEMS":
     case "GD":
     case "STEP":
     case "TIME":
@@ -613,6 +624,7 @@ function convertIdentifer(node: Acorn.Identifier): Wwa.Symbol | Wwa.Literal {
     case "LP":
     case "SORT_A":
     case "SORT_B":
+    case "ITEM_COUNT_ALL":
     case "undefined":
       return {
         type: "Symbol",
