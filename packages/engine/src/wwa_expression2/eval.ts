@@ -1278,6 +1278,18 @@ export class EvalCalcWwaNode {
         }
         return targetArray.unshift(this.evalWwaNode(node.value[1]));
       }
+      case "ITEM_COUNT": {
+        this._checkArgsLength(1, node);
+        const targetItemID = Number(this.evalWwaNode(node.value[0]));
+        if (targetItemID < 0) {
+          throw new Error("アイテム番号が不正です");
+        }
+        return game_status.itemBox.filter((itemID) => itemID === targetItemID).length;
+      }
+      case "ITEM_COUNT_ALL": {
+        return game_status.itemBox.filter((itemID) => itemID !== 0).length;
+      }
+
       default:
         throw new Error("未定義の関数が指定されました: "+node.functionName);
     }
@@ -1569,7 +1581,18 @@ export class EvalCalcWwaNode {
         this.generator.updateLoopLimit(loopLimit);
         return loopLimit;
       }
+      case 'STEP': {
+        const step = this.evalWwaNode(node.value);
+        this.generator.wwa.setPlayerStatus(MacroStatusIndex.MOVES, step, true);
+        return step;
+      }
+      case 'PDIR': {
+        const pdir = this.evalWwaNode(node.value);
+        this.generator.wwa.setPlayerDirection(pdir);
+        return pdir;
+      }
       default:
+        // HACK: 他の箇所を見ると Error を投げるのが望ましそうだが、互換性のために console.error するだけにする
         console.error("未実装の要素です: "+node.kind);
         return undefined;
     }
@@ -1664,11 +1687,15 @@ export class EvalCalcWwaNode {
       case "AT_TOTAL":
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
         return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.strength ?? gameStatus.totalStatus.strength;
+      case "AT_ITEMS":
+        return gameStatus.itemStatus.strength;
       case "DF":
         return gameStatus.bareStatus.defence;
       case "DF_TOTAL":
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
         return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.defence ?? gameStatus.totalStatus.defence;
+      case "DF_ITEMS":
+        return gameStatus.itemStatus.defence;
       case "GD":      
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
         return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.gold ?? gameStatus.totalStatus.gold;
@@ -1733,6 +1760,8 @@ export class EvalCalcWwaNode {
           throw new Error("SORT_BはSORT関数の比較関数内でのみ使用可能です。");
         }
         return this.for_id.sort_b?.value;
+      case "ITEM_COUNT_ALL": 
+        return this.generator.wwa.getGameStatus().itemBox.filter((itemId) => itemId !== 0).length;
       default:
         throw new Error("このシンボルは取得できません")
     }
