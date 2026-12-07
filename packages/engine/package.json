@@ -1,6 +1,6 @@
 {
   "name": "@wwawing/engine",
-  "version": "3.12.33",
+  "version": "3.12.34",
   "description": "World Wide Adventure: an RPG Engine.",
   "main": "./lib/wwa.js",
   "files": [
