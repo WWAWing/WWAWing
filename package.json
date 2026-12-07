@@ -48,5 +48,5 @@
     "npm": "使えない",
     "pnpm": ">=12"
   },
-  "packageManager": "pnpm@12.14.0"
+  "packageManager": "pnpm@12.25.1"
 }
