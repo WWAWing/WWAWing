@@ -1663,53 +1663,56 @@ export class EvalCalcWwaNode {
   }
 
   evalSymbol(node: Wwa.Symbol) {
-    const gameStatus = this.generator.wwa.getGameStatus();
+    // getGameStatus() はアイテムボックスのコピーなどを含み重いため、必要になったときだけ取得する。
+    // (戦闘予測のダメージ関数のように、シンボル評価が大量に呼ばれるケースでのボトルネック対策)
+    let cachedGameStatus: ReturnType<WWA["getGameStatus"]> | undefined;
+    const getGameStatus = () => cachedGameStatus ??= this.generator.wwa.getGameStatus();
     const enemyStatus = this.generator.wwa.getEnemyStatus();
     switch(node.name) {
       case "X":
-        return this.generator.state.triggerParts?.position.x ?? gameStatus.playerCoord.x;
+        return this.generator.state.triggerParts?.position.x ?? getGameStatus().playerCoord.x;
       case "Y":
-        return this.generator.state.triggerParts?.position.y ?? gameStatus.playerCoord.y;
+        return this.generator.state.triggerParts?.position.y ?? getGameStatus().playerCoord.y;
       case "ID":
         return this.generator.state.triggerParts?.id ?? -1;
       case "TYPE":
         return this.generator.state.triggerParts?.type ?? -1;
       case "PX":
-        return gameStatus.playerCoord.x;
+        return getGameStatus().playerCoord.x;
       case "PY":
-        return gameStatus.playerCoord.y;
+        return getGameStatus().playerCoord.y;
       case "CX":
-        return gameStatus.cameraCoord.x;
+        return getGameStatus().cameraCoord.x;
       case "CY":
-        return gameStatus.cameraCoord.y;
+        return getGameStatus().cameraCoord.y;
       case "AT":
-        return gameStatus.bareStatus.strength;
+        return getGameStatus().bareStatus.strength;
       case "AT_TOTAL":
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
-        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.strength ?? gameStatus.totalStatus.strength;
+        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.strength ?? getGameStatus().totalStatus.strength;
       case "AT_ITEMS":
-        return gameStatus.itemStatus.strength;
+        return getGameStatus().itemStatus.strength;
       case "DF":
-        return gameStatus.bareStatus.defence;
+        return getGameStatus().bareStatus.defence;
       case "DF_TOTAL":
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
-        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.defence ?? gameStatus.totalStatus.defence;
+        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.defence ?? getGameStatus().totalStatus.defence;
       case "DF_ITEMS":
-        return gameStatus.itemStatus.defence;
+        return getGameStatus().itemStatus.defence;
       case "GD":      
         // 戦闘予測の場合は戦闘予測用ステータスで計算       
-        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.gold ?? gameStatus.totalStatus.gold;
+        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.gold ?? getGameStatus().totalStatus.gold;
       case "HP":
         // 戦闘予測の場合は戦闘予測用ステータスで計算
-        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.energy ?? gameStatus.totalStatus.energy;
+        return this.generator.state.battleDamageCalculation?.estimatingParams?.playerStatus.energy ?? getGameStatus().totalStatus.energy;
       case "HPMAX":
-        return gameStatus.energyMax;
+        return getGameStatus().energyMax;
       case "STEP":
-        return gameStatus.moveCount;
+        return getGameStatus().moveCount;
       case "TIME":
-        return gameStatus.playTime;
+        return getGameStatus().playTime;
       case "PDIR":
-        return gameStatus.playerDirection
+        return getGameStatus().playerDirection
       /** for文用（暫定） */
       case 'i':
         return this.for_id.i;
@@ -1738,13 +1741,13 @@ export class EvalCalcWwaNode {
       case 'PICTURE':
         throw new Error("この機能はまだ実装されていません！");
       case 'PLAYER_PX':
-        return getPlayerCoordPx(gameStatus.playerCoord.x, gameStatus.cameraCoord.x);
+        return getPlayerCoordPx(getGameStatus().playerCoord.x, getGameStatus().cameraCoord.x);
       case 'PLAYER_PY':
-        return getPlayerCoordPy(gameStatus.playerCoord.y, gameStatus.cameraCoord.y);
+        return getPlayerCoordPy(getGameStatus().playerCoord.y, getGameStatus().cameraCoord.y);
       case 'MOVE_SPEED':
-        return speedList[gameStatus.gameSpeedIndex];
+        return speedList[getGameStatus().gameSpeedIndex];
       case 'MOVE_FRAME_TIME':
-        return WWAConsts.CHIP_SIZE / speedList[gameStatus.gameSpeedIndex];
+        return WWAConsts.CHIP_SIZE / speedList[getGameStatus().gameSpeedIndex];
       case 'LP':
         // LOG出力用として返す
         return this.for_id.LP;
