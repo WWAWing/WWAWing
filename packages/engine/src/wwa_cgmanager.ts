@@ -351,6 +351,34 @@ export class CGManager {
         this._ctx.clearRect(x, y, w, h);
     }
 
+    /**
+     * 予測ダメージをパーツの左下に左揃えで描画します。
+     * @param text 描画するテキスト
+     * @param color 描画色
+     * @param canvasX パーツの描画先 X 座標
+     * @param canvasY パーツの描画先 Y 座標
+     * @param yLimit 描画可能な Y 座標の上限 (画面切り替えエフェクト用)
+     */
+    public drawEstimatedDamage(text: string, color: string, canvasX: number, canvasY: number, yLimit: number): void {
+        const textBottomY = canvasY + Consts.CHIP_SIZE - 1;
+        if (textBottomY > yLimit) {
+            return;
+        }
+        // 縁取り (lineWidth 3 の半分) が左隣のパーツにはみ出さないよう少し内側に寄せる
+        const textX = canvasX + 2;
+        this._ctx.save();
+        this._ctx.font = "bold 12px sans-serif";
+        this._ctx.textAlign = "left";
+        this._ctx.textBaseline = "bottom";
+        this._ctx.lineJoin = "round";
+        this._ctx.lineWidth = 3;
+        this._ctx.strokeStyle = "#000000";
+        this._ctx.strokeText(text, textX, textBottomY);
+        this._ctx.fillStyle = color;
+        this._ctx.fillText(text, textX, textBottomY);
+        this._ctx.restore();
+    }
+
     public drawBase(x: number, y: number, w: number, h: number): void {
         this._ctx.fillStyle = "#9E9E9E";
         this._ctx.fillRect(x, y, w, h);

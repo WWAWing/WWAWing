@@ -44,7 +44,7 @@ import { ObjectMovingDataManager } from "./wwa_motion";
 import { parseMacro } from "./wwa_macro";
 import { ParsedMessage, isEmptyMessageTree, MessageRequestPage, Node, Page, generatePagesByRawMessage } from "./wwa_message";
 import { MessageWindow, MonsterWindow, ScoreWindow, GameFrameRateWindow } from "./wwa_window"
-import { BattleEstimateWindow } from "./wwa_estimate_battle";
+import { BattleEstimateWindow, EstimatedBattleResultCache, estimateBattleResult, formatEstimatedDamageLabel, type EstimatedBattleResult } from "./wwa_estimate_battle";
 import { PasswordWindow, Mode } from "./wwa_password_window";
 import { inject, checkTouchDevice } from "./wwa_inject_html";
 import { ItemMenu } from "./wwa_item_menu";
@@ -123,6 +123,10 @@ export class WWA {
     private _mouseControllerElement: HTMLDivElement;
     private _statusPressCounter: Status; // ステータス型があるので、アニメーション残りカウンタもこれで代用しまぁす。
     private _battleEstimateWindow: BattleEstimateWindow;
+    /** マップ上のモンスターに予測ダメージを描画するか (B キーで切り替え) */
+    private _isEstimatedDamageOnMapVisible: boolean = true;
+    /** 戦闘結果予測のキャッシュ (マップ上の予測ダメージ描画と戦闘予測ウィンドウで共有) */
+    private _estimatedBattleResultCache = new EstimatedBattleResultCache(1000);
     private _passwordWindow: PasswordWindow;
     private _wwaSave: WWASave;
 
@@ -2609,6 +2613,9 @@ export class WWA {
                     this._gamePadStore.buttonTrigger(GamePadState.BUTTON_INDEX_Y)) {
                     // コマンドのヘルプ 
                     this._displayHelp();
+                } else if (this._keyStore.checkHitKey(KeyCode.KEY_B)) {
+                    // 予測ダメージ表示の切り替え
+                    this._isEstimatedDamageOnMapVisible = !this._isEstimatedDamageOnMapVisible;
                 } else if (this._keyStore.checkHitKey(KeyCode.KEY_F)) {
                     if (this._frameRateDisplayingPattern === "default-off" || this._frameRateDisplayingPattern === "default-on") {
                         this._gameFrameRateWindow.toggleVisibility();
@@ -3086,7 +3093,10 @@ export class WWA {
             );
         }
 
-        // 7. マクロ文で描画されるエフェクトや顔表示、フレームなどを描画
+        // 7. モンスターの予測ダメージを描画
+        this._drawEstimatedDamages(cpParts, cpOffset, yLimit);
+
+        // 8. マクロ文で描画されるエフェクトや顔表示、フレームなどを描画
         this._drawEffect();
         this._drawPictures();
         this._drawFaces();
@@ -3331,6 +3341,52 @@ export class WWA {
             this._cgManager.drawObjectCanvas(animationType ? 1 : 0);
         }
 
+    }
+
+    /**
+     * 画面内のモンスターの上に、戦闘時にプレイヤーが受ける予測ダメージを描画します。
+     */
+    private _drawEstimatedDamages(cpParts: Coord, cpOffset: Coord, yLimit: number): void {
+        if (cpParts === void 0 || !this._isEstimatedDamageOnMapVisible || this._wwaData.battleEstimateDisabled) {
+            return;
+        }
+        const playerStatus = this._player.getStatus();
+        const xLeft = Math.max(0, cpParts.x - 1);
+        const xRight = Math.min(this._wwaData.mapWidth - 1, cpParts.x + Consts.H_PARTS_NUM_IN_WINDOW);
+        const yTop = Math.max(0, cpParts.y - 1);
+        const yBottom = Math.min(this._wwaData.mapWidth - 1, cpParts.y + Consts.V_PARTS_NUM_IN_WINDOW);
+        for (let x = xLeft; x <= xRight; x++) {
+            for (let y = yTop; y <= yBottom; y++) {
+                const partsId = this._wwaData.mapObject[y][x];
+                if (partsId === 0) {
+                    continue;
+                }
+                const attributes = this._wwaData.objectAttribute[partsId];
+                if (attributes[Consts.ATR_TYPE] !== Consts.OBJECT_MONSTER) {
+                    continue;
+                }
+                const coord = new Coord(x, y);
+                if (this._checkNoDrawObject(coord, attributes[Consts.ATR_TYPE], attributes[Consts.ATR_NUMBER])) {
+                    continue;
+                }
+                // 戦闘中のモンスターには描画しない
+                if (this._player.isFighting() && this._monster && coord.equals(this._monster.position)) {
+                    continue;
+                }
+                const result = this.estimateBattleResultWithCache(playerStatus, this._createMonster(partsId, coord));
+                const label = formatEstimatedDamageLabel(result, playerStatus.energy);
+                let canvasX = Consts.CHIP_SIZE * (x - cpParts.x) - cpOffset.x;
+                let canvasY = Consts.CHIP_SIZE * (y - cpParts.y) - cpOffset.y;
+                if (attributes[Consts.ATR_MOVE] !== MoveType.STATIC) {
+                    const offset = this._objectMovingDataManager.getOffsetByBeforePartsCoord(coord);
+                    if (offset !== null) {
+                        canvasX += offset.x;
+                        canvasY += offset.y;
+                    }
+                }
+                this._cgManager.drawEstimatedDamage(label.text, label.color, canvasX, canvasY, yLimit);
+            }
+        }
     }
 
     private _drawEffect(): void {
@@ -5414,9 +5470,7 @@ export class WWA {
         this._battleEstimateWindow.update(
             this._player.getStatus(),
             monsterList,
-            (playerStatus: Status, monster: Monster) => this._player.calcBattleResultForPlayerTurn(playerStatus, monster.status, true),
-            (monster: Monster, playerStatus: Status) => this._player.calcBattleResultForEnemyTurn(monster.status, playerStatus, true),
-            this.isUsingDefaultDamageCalcFunction()
+            (playerStatus: Status, monster: Monster) => this.estimateBattleResultWithCache(playerStatus, monster)
         );
         this._battleEstimateWindow.show();
         this._player.setEstimateWindowWating();
@@ -5427,6 +5481,23 @@ export class WWA {
             this.evalCalcWwaNodeGenerator.evalWwaNode(battleReportFunc);
         }
         return true;
+    }
+
+    /**
+     * 戦闘結果を予測します。同じプレイヤー・モンスターのステータスの組み合わせについてはキャッシュされた結果を返します。
+     */
+    public estimateBattleResultWithCache(playerStatus: Status, monster: Monster): EstimatedBattleResult {
+        return this._estimatedBattleResultCache.getOrCalculate(
+            playerStatus,
+            monster.status,
+            () => estimateBattleResult(
+                playerStatus,
+                monster,
+                (status: Status, monster: Monster) => this._player.calcBattleResultForPlayerTurn(status, monster.status, true),
+                (monster: Monster, status: Status) => this._player.calcBattleResultForEnemyTurn(monster.status, status, true),
+                this.isUsingDefaultDamageCalcFunction()
+            )
+        );
     }
 
     public isUsingDefaultDamageCalcFunction(): boolean {
@@ -5609,6 +5680,7 @@ export class WWA {
                 case DEVICE_TYPE.PC:
                     helpMessage = "【操作方法：Ｆ１２でも開けます】\n" +
                         "Ｆ１、Ｍ：戦闘結果予測の表示\n" +
+                        "Ｂ：予測ダメージ表示の切り替え\n" +
                         "Ｆ３：復帰用パスワード入力\n" +
                         "Ｆ４：復帰用パスワード表示\n" +
                         "Ｆ５：一時保存データの読み込み\n" +

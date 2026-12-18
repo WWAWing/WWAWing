@@ -110,9 +110,7 @@ export class BattleEstimateWindow {
     public update(
         playerStatus: Status,
         monsters: Monster[],
-        calcPlayerTurnResult: (playerStatus: Status, monster: Monster) => BattleTurnResult,
-        calcEnemyTurnResult: (monster: Monster, playerStatus: Status) => BattleTurnResult,
-        usingDefaultDamageFunction: boolean
+        estimate: (playerStatus: Status, monster: Monster) => EstimatedBattleResult
     ): void {
         // モンスターの種類が8種類を超える場合は、先頭の8種類のみ処理
         for (let i = 0; i < WWAConsts.BATTLE_ESTIMATE_MONSTER_TYPE_MAX; i++) {
@@ -128,13 +126,7 @@ export class BattleEstimateWindow {
             const str = this._wwa.getObjectAttributeById(monsters[i].partsID, WWAConsts.ATR_STRENGTH);
             const def = this._wwa.getObjectAttributeById(monsters[i].partsID, WWAConsts.ATR_DEFENCE);
             const enemyStatus = new Status(eng, str, def, 0);
-            const result = calc(
-                playerStatus,
-                monsters[i],
-                calcPlayerTurnResult,
-                calcEnemyTurnResult,
-                usingDefaultDamageFunction,
-            );
+            const result = estimate(playerStatus, monsters[i]);
             this._edes[i].setResult(imgPos, enemyStatus, result);
 
             this._edes[i].show();
@@ -151,7 +143,7 @@ export class BattleEstimateWindow {
     }
 }
 
-interface EstimatedBattleResult {
+export interface EstimatedBattleResult {
   noSettled?: boolean,
   isOverMaxTurn?: boolean,
   cannotDamageMonster?: boolean,
@@ -159,7 +151,7 @@ interface EstimatedBattleResult {
 }
 
 // 戦闘結果を予測します。プレイヤーの生命力は考慮されない点に注意してください。
-function calc(
+export function estimateBattleResult(
     playerStatus: Status,
     monster: Monster,
     calcPlayerTurnResult: (playerStatus: Status, monster: Monster) => BattleTurnResult,
@@ -225,5 +217,159 @@ function calc(
         } else if (turnLength > 20000) {
             return { isOverMaxTurn: true, estimatedDamage: 0 };
         }
+    }
+}
+
+export interface EstimatedDamageLabel {
+    text: string;
+    /** 描画色 (CSS カラー文字列) */
+    color: string;
+}
+
+export const EstimatedDamageColor = {
+    /** ダメージなし (D <= 0) */
+    NO_DAMAGE: "#11FF11",
+    /** D < HP / 3 */
+    LOW: "#FFFFFF",
+    /** HP / 3 <= D < HP * 2 / 3 */
+    MIDDLE: "#FFFF00",
+    /** HP * 2 / 3 <= D < HP */
+    HIGH: "#FF9933",
+    /** D >= HP, または攻撃無効・勝負がつかない・長期戦 */
+    LETHAL: "#FF2222",
+} as const;
+
+/**
+ * マップ上に描画する予測ダメージのラベルを生成します。
+ * 攻撃無効・勝負がつかない・長期戦の場合は "???" となります。
+ * @param result 戦闘結果予測
+ * @param playerEnergy 現在のプレイヤー生命力
+ */
+export function formatEstimatedDamageLabel(result: EstimatedBattleResult, playerEnergy: number): EstimatedDamageLabel {
+    if (result.cannotDamageMonster || result.isOverMaxTurn || result.noSettled) {
+        return { text: "???", color: EstimatedDamageColor.LETHAL };
+    }
+    const damage = result.estimatedDamage;
+    return { text: formatEstimatedDamageValue(damage), color: getEstimatedDamageColor(damage, playerEnergy) };
+}
+
+/** SI 接頭辞表記に切り替えるダメージ量の下限 */
+const SI_PREFIX_THRESHOLD = 100000;
+const SI_PREFIXES = ["", "k", "M", "G", "T", "P"] as const;
+
+/**
+ * 予測ダメージ量を描画用の文字列にします。
+ * 10万以上の場合は SI 接頭辞 (k, M, G, ...) を使い、小数点以下を切り上げて表記します。
+ * 例: 100000 → "100k", 123456 → "124k", 999999 → "1M", 1000000 → "1M", 1000001 → "2M"
+ * Number.MAX_SAFE_INTEGER までの整数で正確に計算できます。
+ */
+export function formatEstimatedDamageValue(damage: number): string {
+    if (damage < SI_PREFIX_THRESHOLD) {
+        return String(damage);
+    }
+    const value = Math.ceil(damage);
+    // 1 以上となる最大の接頭辞を選ぶ
+    let prefixIndex = 0;
+    while (prefixIndex < SI_PREFIXES.length - 1 && value >= 1000 ** (prefixIndex + 1)) {
+        prefixIndex++;
+    }
+    let scaled = ceilDiv(value, 1000 ** prefixIndex);
+    // 切り上げで 1000 に達した場合は次の接頭辞に繰り上げる (例: 999999 → 1000k → 1M)
+    if (scaled >= 1000 && prefixIndex < SI_PREFIXES.length - 1) {
+        prefixIndex++;
+        scaled = ceilDiv(value, 1000 ** prefixIndex);
+    }
+    return scaled + SI_PREFIXES[prefixIndex];
+}
+
+/**
+ * 正の整数同士の除算を切り上げで行います。
+ * 浮動小数点の丸めで商がずれる場合があるため、剰余を整数演算で求めて補正します。
+ */
+function ceilDiv(dividend: number, divisor: number): number {
+    let quotient = Math.floor(dividend / divisor);
+    let remainder = dividend - quotient * divisor;
+    if (remainder < 0) {
+        quotient--;
+        remainder += divisor;
+    } else if (remainder >= divisor) {
+        quotient++;
+        remainder -= divisor;
+    }
+    return remainder > 0 ? quotient + 1 : quotient;
+}
+
+/**
+ * 予測ダメージ量とプレイヤー生命力から描画色を決定します。
+ * 浮動小数点誤差を避けるため、HP / 3 などとの比較は両辺に 3 を掛けて行います。
+ */
+function getEstimatedDamageColor(damage: number, playerEnergy: number): string {
+    if (damage <= 0) {
+        return EstimatedDamageColor.NO_DAMAGE;
+    } else if (damage >= playerEnergy) {
+        return EstimatedDamageColor.LETHAL;
+    } else if (damage * 3 < playerEnergy) {
+        return EstimatedDamageColor.LOW;
+    } else if (damage * 3 < playerEnergy * 2) {
+        return EstimatedDamageColor.MIDDLE;
+    }
+    return EstimatedDamageColor.HIGH;
+}
+
+/**
+ * 戦闘結果予測のキャッシュ (LRU)。
+ * プレイヤーとモンスターのステータス (生命力・攻撃力・防御力) が同じなら予測結果も同じとみなします。
+ *
+ * 注) WWA Script のダメージ計算関数 (CALC_PLAYER_TO_ENEMY_DAMAGE, CALC_ENEMY_TO_PLAYER_DAMAGE) は
+ * ゲームプレイ中に書き換わらないため、ステータスのみをキーにしています。
+ * ダメージ計算関数がステータス以外 (変数など) を参照している場合はキャッシュ結果が古くなりますが、
+ * そのような場合はそもそも正しい戦闘予測ができないため考慮しません。
+ */
+export class EstimatedBattleResultCache {
+    private _entries = new Map<string, EstimatedBattleResult>();
+
+    public constructor(private readonly _maxSize: number = 1000) {}
+
+    public get size(): number {
+        return this._entries.size;
+    }
+
+    /**
+     * キャッシュから予測結果を取得し、なければ calculate で計算してキャッシュします。
+     */
+    public getOrCalculate(
+        playerStatus: Status,
+        enemyStatus: Status,
+        calculate: () => EstimatedBattleResult
+    ): EstimatedBattleResult {
+        const key = EstimatedBattleResultCache.makeKey(playerStatus, enemyStatus);
+        const cached = this._entries.get(key);
+        if (cached !== undefined) {
+            // 最近使ったものとして末尾に移動
+            this._entries.delete(key);
+            this._entries.set(key, cached);
+            return cached;
+        }
+        const result = calculate();
+        if (this._entries.size >= this._maxSize) {
+            // Map は挿入順を保持するため、先頭が最も長く使われていないエントリ
+            const oldestKey = this._entries.keys().next().value;
+            if (oldestKey !== undefined) {
+                this._entries.delete(oldestKey);
+            }
+        }
+        this._entries.set(key, result);
+        return result;
+    }
+
+    public clear(): void {
+        this._entries.clear();
+    }
+
+    private static makeKey(playerStatus: Status, enemyStatus: Status): string {
+        return [
+            playerStatus.energy, playerStatus.strength, playerStatus.defence,
+            enemyStatus.energy, enemyStatus.strength, enemyStatus.defence,
+        ].join(",");
     }
 }
