@@ -125,28 +125,33 @@ function CALL_JUMPGATE() {
   MSG("jumpgate移動しました")
 }
 
-/**
- * プレイヤーから敵に与えるダメージ計算式
- */
-function CALC_PLAYER_TO_ENEMY_DAMAGE() {
-  // 試験的にHPが10000以上なら先頭を即座に打ち切る
-  if (HP > 10000) {
-    ABORT_BATTLE();
-  }
-  if (AT >= ENEMY_DF) {
-    return AT - ENEMY_DF;
-  } else {
-    return 0;
-  }
-}
-
-/**
- * 敵からプレイヤーに与えるダメージ計算式
- */
-function CALC_ENEMY_TO_PLAYER_DAMAGE() {
-  if (ENEMY_AT >= DF) {
-    return ENEMY_AT - DF;
-  } else {
-    return 0;
-  }
-}
+// ダメージ計算関数を定義すると、デフォルトの計算式 (攻撃力 - 防御力) の代わりに使われます。
+// 定義しない場合は、戦闘予測をシミュレーションせずに計算式で高速に求めるため、サンプルではコメントアウトしています。
+// /**
+//  * プレイヤーから敵に与えるダメージ計算式
+//  * 戦闘予測でも正しく計算されるよう、プレイヤーのステータスは AT_TOTAL / DF_TOTAL (装備込み) を使います。
+//  * AT / DF は戦闘予測中も実際の素のステータスを返すため、戦闘予測の結果が正しくなりません。
+//  */
+// function CALC_PLAYER_TO_ENEMY_DAMAGE() {
+//   // 試験的にHPが10000以上なら先頭を即座に打ち切る
+//   if (HP > 10000) {
+//     ABORT_BATTLE();
+//   }
+//   if (AT_TOTAL >= ENEMY_DF) {
+//     return AT_TOTAL - ENEMY_DF;
+//   } else {
+//     return 0;
+//   }
+// }
+//
+// /**
+//  * 敵からプレイヤーに与えるダメージ計算式
+//  * プレイヤーのステータスは AT_TOTAL / DF_TOTAL (装備込み) を使います。
+//  */
+// function CALC_ENEMY_TO_PLAYER_DAMAGE() {
+//   if (ENEMY_AT >= DF_TOTAL) {
+//     return ENEMY_AT - DF_TOTAL;
+//   } else {
+//     return 0;
+//   }
+// }

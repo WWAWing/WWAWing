@@ -150,6 +150,9 @@ export interface EstimatedBattleResult {
   estimatedDamage: number
 }
 
+/** 戦闘結果予測で「長期戦が予想されます」と判定するターン数 (プレイヤー・敵の攻撃を 1 ターンずつ数える) */
+const ESTIMATE_MAX_TURN_LENGTH = 20000;
+
 // 戦闘結果を予測します。プレイヤーの生命力は考慮されない点に注意してください。
 export function estimateBattleResult(
     playerStatus: Status,
@@ -158,6 +161,35 @@ export function estimateBattleResult(
     calcEnemyTurnResult: (monster: Monster, playerStatus: Status) => BattleTurnResult,
     usingDefaultDamageFunction: boolean
  ): EstimatedBattleResult {
+    return runToCompletion(estimateBattleResultIterator(
+        playerStatus, monster, calcPlayerTurnResult, calcEnemyTurnResult, usingDefaultDamageFunction
+    ));
+}
+
+/** 中断・再開可能な計算 (1 ステップごとに yield し、最後に結果を return する) */
+export type EstimationIterator<T> = Generator<void, T, void>;
+
+/**
+ * 中断・再開可能な計算を最後まで同期的に実行して結果を返します。
+ */
+export function runToCompletion<T>(iterator: EstimationIterator<T>): T {
+    let step = iterator.next();
+    while (!step.done) {
+        step = iterator.next();
+    }
+    return step.value;
+}
+
+/**
+ * estimateBattleResult の中断・再開可能版。1 ターン (プレイヤーと敵の攻撃 1 回ずつ) ごとに yield します。
+ */
+export function* estimateBattleResultIterator(
+    playerStatus: Status,
+    monster: Monster,
+    calcPlayerTurnResult: (playerStatus: Status, monster: Monster) => BattleTurnResult,
+    calcEnemyTurnResult: (monster: Monster, playerStatus: Status) => BattleTurnResult,
+    usingDefaultDamageFunction: boolean
+): EstimationIterator<EstimatedBattleResult> {
     const clonedMonster = monster.clone();
     const clonedPlayerStatus = playerStatus.clone();
 
@@ -184,6 +216,9 @@ export function estimateBattleResult(
     // 生命力をシミュレーションする環境構築が必要
     // 根本的には、ダメージ関数については参照できる変数などのシンボルに制約を入れることになりそう
     while (1) {
+        if (turnLength > 0) {
+            yield;
+        }
         turnLength++;
         const playerTurnResult = calcPlayerTurnResult(clonedPlayerStatus, clonedMonster);
         clonedMonster.status.energy -= playerTurnResult.damage;
@@ -199,7 +234,7 @@ export function estimateBattleResult(
             // プレイヤー生命力が負になってもダメージシミュレーションは継続するため、中断が呼ばれた時にプレイヤーがゲームオーバーなら勝負がついているので注意
             // ただし、戦闘開始前にプレイヤー生命力が 0 (以下) だった場合は、初手で中断を食らってもゲームオーバー判定にならないので勝負がつかない判定となる
             return { noSettled: (playerEnergyBeforeBattle <= 0 || clonedPlayerStatus.energy > 0) && clonedMonster.status.energy > 0, estimatedDamage }
-        } else if (turnLength > 20000) {
+        } else if (turnLength > ESTIMATE_MAX_TURN_LENGTH) {
             return { isOverMaxTurn: true, estimatedDamage: 0 };
         }
         turnLength++;
@@ -214,7 +249,7 @@ export function estimateBattleResult(
         clonedPlayerStatus.energy = Math.max(clonedPlayerStatus.energy - damageEnemyToPlayer, 0);
         if (noDamageTurnLength > WWAConsts.FIGHT_DRAW_TURN || enemyTurnResult.aborted)  {
             return { noSettled: (playerEnergyBeforeBattle <= 0 || clonedPlayerStatus.energy > 0) && clonedMonster.status.energy > 0, estimatedDamage }
-        } else if (turnLength > 20000) {
+        } else if (turnLength > ESTIMATE_MAX_TURN_LENGTH) {
             return { isOverMaxTurn: true, estimatedDamage: 0 };
         }
     }
@@ -325,8 +360,8 @@ function getEstimatedDamageColor(damage: number, playerEnergy: number): string {
  * ダメージ計算関数がステータス以外 (変数など) を参照している場合はキャッシュ結果が古くなりますが、
  * そのような場合はそもそも正しい戦闘予測ができないため考慮しません。
  */
-export class EstimatedBattleResultCache {
-    private _entries = new Map<string, EstimatedBattleResult>();
+export class EstimatedBattleResultCache<T = EstimatedBattleResult> {
+    private _entries = new Map<string, T>();
 
     public constructor(private readonly _maxSize: number = 1000) {}
 
@@ -340,17 +375,37 @@ export class EstimatedBattleResultCache {
     public getOrCalculate(
         playerStatus: Status,
         enemyStatus: Status,
-        calculate: () => EstimatedBattleResult
-    ): EstimatedBattleResult {
+        calculate: () => T
+    ): T {
+        const cached = this.get(playerStatus, enemyStatus);
+        if (cached !== undefined) {
+            return cached;
+        }
+        const result = calculate();
+        this.set(playerStatus, enemyStatus, result);
+        return result;
+    }
+
+    /**
+     * キャッシュから予測結果を取得します。なければ undefined を返します。
+     */
+    public get(playerStatus: Status, enemyStatus: Status): T | undefined {
         const key = EstimatedBattleResultCache.makeKey(playerStatus, enemyStatus);
         const cached = this._entries.get(key);
         if (cached !== undefined) {
             // 最近使ったものとして末尾に移動
             this._entries.delete(key);
             this._entries.set(key, cached);
-            return cached;
         }
-        const result = calculate();
+        return cached;
+    }
+
+    /**
+     * 予測結果をキャッシュします。
+     */
+    public set(playerStatus: Status, enemyStatus: Status, value: T): void {
+        const key = EstimatedBattleResultCache.makeKey(playerStatus, enemyStatus);
+        this._entries.delete(key);
         if (this._entries.size >= this._maxSize) {
             // Map は挿入順を保持するため、先頭が最も長く使われていないエントリ
             const oldestKey = this._entries.keys().next().value;
@@ -358,18 +413,284 @@ export class EstimatedBattleResultCache {
                 this._entries.delete(oldestKey);
             }
         }
-        this._entries.set(key, result);
-        return result;
+        this._entries.set(key, value);
     }
 
     public clear(): void {
         this._entries.clear();
     }
 
-    private static makeKey(playerStatus: Status, enemyStatus: Status): string {
+    public static makeKey(playerStatus: Status, enemyStatus: Status): string {
         return [
             playerStatus.energy, playerStatus.strength, playerStatus.defence,
             enemyStatus.energy, enemyStatus.strength, enemyStatus.defence,
         ].join(",");
+    }
+}
+
+/**
+ * 予測結果が数値として表示できる (攻撃無効・勝負がつかない・長期戦のいずれでもない) かどうか
+ */
+function isSettledEstimate(result: EstimatedBattleResult): boolean {
+    return !(result.cannotDamageMonster || result.isOverMaxTurn || result.noSettled);
+}
+
+/**
+ * 予測結果 after が before より改善しているかどうか。
+ * 「???」から数値になった場合、または予測ダメージが減った場合に改善とみなします。
+ */
+function isImprovedEstimate(before: EstimatedBattleResult, after: EstimatedBattleResult): boolean {
+    if (!isSettledEstimate(after)) {
+        return false;
+    }
+    if (!isSettledEstimate(before)) {
+        return true;
+    }
+    return after.estimatedDamage < before.estimatedDamage;
+}
+
+/**
+ * プレイヤーの攻撃力をいくつ上げると予測結果が改善する (予測ダメージが減る、または「???」でなくなる) かを求めます。
+ * 改善の余地がない場合 (予測ダメージが既に 0、または攻撃力をいくら上げても改善しない場合) は 0 を返します。
+ *
+ * デフォルトのダメージ計算式の場合は計算式で求めます。
+ * カスタムダメージ関数の場合は「攻撃力を上げても予測ダメージは増えない」と仮定し、指数探索 + 二分探索で求めます。
+ *
+ * @param playerStatus プレイヤーのステータス
+ * @param enemyStatus モンスターのステータス
+ * @param estimate 指定したプレイヤーステータスで戦闘結果を予測する関数
+ * @param usingDefaultDamageFunction デフォルトのダメージ計算式を使っているか
+ */
+export function estimateRequiredStrengthIncrease(
+    playerStatus: Status,
+    enemyStatus: Status,
+    estimate: (playerStatus: Status) => EstimatedBattleResult,
+    usingDefaultDamageFunction: boolean
+): number {
+    return runToCompletion(estimateRequiredStrengthIncreaseIterator(
+        playerStatus,
+        enemyStatus,
+        function* (status: Status) { return estimate(status); },
+        usingDefaultDamageFunction
+    ));
+}
+
+/**
+ * estimateRequiredStrengthIncrease の中断・再開可能版。
+ * estimate も中断・再開可能な計算として受け取り、その途中経過をそのまま yield します。
+ */
+export function* estimateRequiredStrengthIncreaseIterator(
+    playerStatus: Status,
+    enemyStatus: Status,
+    estimate: (playerStatus: Status) => EstimationIterator<EstimatedBattleResult>,
+    usingDefaultDamageFunction: boolean
+): EstimationIterator<number> {
+    if (usingDefaultDamageFunction) {
+        return estimateRequiredStrengthIncreaseByDefaultFormula(playerStatus, enemyStatus);
+    }
+    const current = yield* estimate(playerStatus);
+    if (isSettledEstimate(current) && current.estimatedDamage <= 0) {
+        return 0;
+    }
+    const isImprovedBy = function* (increase: number): EstimationIterator<boolean> {
+        const status = playerStatus.clone();
+        status.strength += increase;
+        return isImprovedEstimate(current, yield* estimate(status));
+    };
+    const maxIncrease = Number.MAX_SAFE_INTEGER - Math.max(playerStatus.strength, 0);
+    // 指数探索: 改善する増加量の上限を見つける
+    let ng = 0;
+    let ok = 1;
+    while (!(yield* isImprovedBy(ok))) {
+        if (ok >= maxIncrease) {
+            return 0;
+        }
+        ng = ok;
+        ok = Math.min(ok * 2, maxIncrease);
+    }
+    // 二分探索: ng では改善せず、ok では改善する
+    while (ok - ng > 1) {
+        const mid = ng + Math.floor((ok - ng) / 2);
+        if (yield* isImprovedBy(mid)) {
+            ok = mid;
+        } else {
+            ng = mid;
+        }
+    }
+    return ok;
+}
+
+/**
+ * デフォルトのダメージ計算式 (攻撃側攻撃力 - 防御側防御力) における戦闘結果予測。
+ * estimateBattleResult のシミュレーションと同じ結果を、ターン数によらず O(1) で計算します。
+ *
+ * - プレイヤーの攻撃力 <= 敵の防御力 の場合は攻撃無効
+ * - 1 回の与ダメージ a、倒すまでの攻撃回数 n = ceil(敵生命力 / a) (最低 1 回)
+ * - プレイヤーの n 回目の攻撃で倒すまでに敵は n - 1 回攻撃するので、予測ダメージ = (n - 1) * max(敵攻撃力 - プレイヤー防御力, 0)
+ * - n が「長期戦」の上限を超える場合は長期戦
+ * - プレイヤーの攻撃は毎ターン必ず通るため、「勝負がつかない」にはならない
+ */
+export function estimateBattleResultByDefaultFormula(playerStatus: Status, enemyStatus: Status): EstimatedBattleResult {
+    const damageToEnemy = playerStatus.strength - enemyStatus.defence;
+    if (damageToEnemy <= 0) {
+        return { cannotDamageMonster: true, estimatedDamage: 0 };
+    }
+    const playerAttackCount = Math.max(ceilDiv(Math.max(enemyStatus.energy, 0), damageToEnemy), 1);
+    if (playerAttackCount > MAX_PLAYER_ATTACK_COUNT_TO_SETTLE) {
+        return { isOverMaxTurn: true, estimatedDamage: 0 };
+    }
+    const damageToPlayer = Math.max(enemyStatus.strength - playerStatus.defence, 0);
+    return { estimatedDamage: (playerAttackCount - 1) * damageToPlayer };
+}
+
+/**
+ * 「長期戦」にならずに倒せる最大の攻撃回数。
+ * プレイヤーの n 回目の攻撃で倒す場合、シミュレーション上のターン数は 2n - 1 (敵の攻撃は n - 1 回) となる。
+ */
+const MAX_PLAYER_ATTACK_COUNT_TO_SETTLE = Math.floor(ESTIMATE_MAX_TURN_LENGTH / 2) + 1;
+
+/**
+ * デフォルトのダメージ計算式 (攻撃側攻撃力 - 防御側防御力) における、予測結果を改善するのに必要な攻撃力の増加量。
+ * estimateBattleResult のシミュレーションと同じ結果になるように計算します。
+ */
+export function estimateRequiredStrengthIncreaseByDefaultFormula(playerStatus: Status, enemyStatus: Status): number {
+    const enemyEnergy = enemyStatus.energy;
+    const damageToEnemy = playerStatus.strength - enemyStatus.defence;
+    // 「長期戦」にならないために必要な、1 回あたりの最小ダメージ
+    const minDamageToSettle = Math.max(ceilDiv(Math.max(enemyEnergy, 0), MAX_PLAYER_ATTACK_COUNT_TO_SETTLE), 1);
+
+    if (damageToEnemy < minDamageToSettle) {
+        // 攻撃無効、または長期戦 (???) → 数値で予測できるようになるまで上げる
+        return minDamageToSettle - damageToEnemy;
+    }
+    const damageToPlayer = Math.max(enemyStatus.strength - playerStatus.defence, 0);
+    const playerAttackCount = Math.max(ceilDiv(Math.max(enemyEnergy, 0), damageToEnemy), 1);
+    if (damageToPlayer === 0 || playerAttackCount <= 1) {
+        // 予測ダメージが既に 0
+        return 0;
+    }
+    // 攻撃回数を 1 回減らすのに必要な 1 回あたりのダメージ
+    const requiredDamageToEnemy = ceilDiv(enemyEnergy, playerAttackCount - 1);
+    return requiredDamageToEnemy - damageToEnemy;
+}
+
+/**
+ * 攻撃力の増加量を描画用の文字列にします。
+ * 改善の余地がない場合 (0) は "0"、それ以外は "5" や "100k" のように表記します。
+ */
+export function formatStrengthIncrease(increase: number): string {
+    if (increase <= 0) {
+        return "0";
+    }
+    return formatEstimatedDamageValue(increase);
+}
+
+export interface EstimationJobStats {
+    /** 計算に使った時間の合計 (ms) */
+    busyMs: number;
+    /** 計算に要したフレーム数 */
+    frames: number;
+    /** 実行したステップ数 */
+    steps: number;
+}
+
+interface EstimationJob {
+    iterator: EstimationIterator<unknown>;
+    onComplete: (value: unknown, stats: EstimationJobStats) => void;
+    stats: EstimationJobStats;
+}
+
+/**
+ * 中断・再開可能な計算 (ジョブ) を、1 フレームあたりの時間予算の範囲で少しずつ進めるスケジューラ。
+ *
+ * 使い方 (毎フレーム):
+ * 1. beginFrame() を呼ぶ
+ * 2. 必要な計算を request() で要求する (同じキーのジョブは 1 つにまとめられる)
+ * 3. run() で時間予算の範囲でジョブを進める。そのフレームで要求されなかったジョブは破棄される
+ */
+export class EstimationJobScheduler {
+    private _jobs = new Map<string, EstimationJob>();
+    private _requestedKeys = new Set<string>();
+
+    public constructor(private readonly _now: () => number = () => performance.now()) {}
+
+    /** 実行待ちのジョブ数 */
+    public get pendingJobCount(): number {
+        return this._jobs.size;
+    }
+
+    public beginFrame(): void {
+        this._requestedKeys.clear();
+    }
+
+    /**
+     * 計算を要求します。同じキーのジョブが既にあれば、新たには作りません。
+     * @param key ジョブを識別するキー
+     * @param createIterator ジョブを新たに作る場合に呼ばれる、計算を生成する関数
+     * @param onComplete 計算が完了したときに呼ばれる関数
+     */
+    public request<T>(
+        key: string,
+        createIterator: () => EstimationIterator<T>,
+        onComplete: (value: T, stats: EstimationJobStats) => void
+    ): void {
+        this._requestedKeys.add(key);
+        if (this._jobs.has(key)) {
+            return;
+        }
+        this._jobs.set(key, {
+            iterator: createIterator(),
+            onComplete: onComplete as (value: unknown, stats: EstimationJobStats) => void,
+            stats: { busyMs: 0, frames: 0, steps: 0 }
+        });
+    }
+
+    /**
+     * 時間予算の範囲でジョブを要求順に進めます。
+     * そのフレームで要求されなかったジョブは、もう不要になったものとして破棄します。
+     * @param budgetMs 1 フレームあたりの時間予算 (ms)
+     */
+    public run(budgetMs: number): void {
+        for (const key of Array.from(this._jobs.keys())) {
+            if (!this._requestedKeys.has(key)) {
+                this._jobs.get(key)?.iterator.return(undefined);
+                this._jobs.delete(key);
+            }
+        }
+        const frameStart = this._now();
+        for (const [key, job] of Array.from(this._jobs.entries())) {
+            const jobStart = this._now();
+            if (jobStart - frameStart >= budgetMs) {
+                return;
+            }
+            job.stats.frames++;
+            let now = jobStart;
+            let step = job.iterator.next();
+            job.stats.steps++;
+            while (!step.done) {
+                now = this._now();
+                if (now - frameStart >= budgetMs) {
+                    break;
+                }
+                step = job.iterator.next();
+                job.stats.steps++;
+            }
+            job.stats.busyMs += (step.done ? this._now() : now) - jobStart;
+            if (step.done) {
+                this._jobs.delete(key);
+                job.onComplete(step.value, job.stats);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /** すべてのジョブを破棄します。 */
+    public clear(): void {
+        for (const job of this._jobs.values()) {
+            job.iterator.return(undefined);
+        }
+        this._jobs.clear();
+        this._requestedKeys.clear();
     }
 }

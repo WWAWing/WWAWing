@@ -358,9 +358,11 @@ export class CGManager {
      * @param canvasX パーツの描画先 X 座標
      * @param canvasY パーツの描画先 Y 座標
      * @param yLimit 描画可能な Y 座標の上限 (画面切り替えエフェクト用)
+     * @param lineIndex 下から何行目に描画するか (0 が最下行)
      */
-    public drawEstimatedDamage(text: string, color: string, canvasX: number, canvasY: number, yLimit: number): void {
-        const textBottomY = canvasY + Consts.CHIP_SIZE - 1;
+    public drawEstimatedDamage(text: string, color: string, canvasX: number, canvasY: number, yLimit: number, lineIndex: number = 0): void {
+        const lineHeight = 13;
+        const textBottomY = canvasY + Consts.CHIP_SIZE - 1 - lineHeight * lineIndex;
         if (textBottomY > yLimit) {
             return;
         }

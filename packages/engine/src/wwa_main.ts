@@ -44,7 +44,12 @@ import { ObjectMovingDataManager } from "./wwa_motion";
 import { parseMacro } from "./wwa_macro";
 import { ParsedMessage, isEmptyMessageTree, MessageRequestPage, Node, Page, generatePagesByRawMessage } from "./wwa_message";
 import { MessageWindow, MonsterWindow, ScoreWindow, GameFrameRateWindow } from "./wwa_window"
-import { BattleEstimateWindow, EstimatedBattleResultCache, estimateBattleResult, formatEstimatedDamageLabel, type EstimatedBattleResult } from "./wwa_estimate_battle";
+import {
+    BattleEstimateWindow, EstimatedBattleResultCache, EstimationJobScheduler, estimateBattleResultIterator,
+    estimateBattleResultByDefaultFormula, estimateRequiredStrengthIncreaseByDefaultFormula,
+    estimateRequiredStrengthIncreaseIterator, formatEstimatedDamageLabel, formatStrengthIncrease, runToCompletion,
+    type EstimatedBattleResult, type EstimationIterator, type EstimationJobStats
+} from "./wwa_estimate_battle";
 import { PasswordWindow, Mode } from "./wwa_password_window";
 import { inject, checkTouchDevice } from "./wwa_inject_html";
 import { ItemMenu } from "./wwa_item_menu";
@@ -61,6 +66,11 @@ import { WWANode } from "./wwa_expression2/wwa";
 import * as VarDump from "./wwa_vardump"
 import { makeDefaultWWAOptions } from "./wwa_data/options";
 import { PageAdditionalItem } from "./wwa_expression2/typedef";
+
+/** マップ上の予測ダメージの計算に 1 フレームあたり使ってよい時間 (ms) */
+const ESTIMATION_BUDGET_MS_PER_FRAME = 5;
+/** マップ上の予測ダメージが計算中のときに表示するテキスト */
+const ESTIMATING_TEXT = "...";
 
 let wwa: WWA
 
@@ -127,6 +137,10 @@ export class WWA {
     private _isEstimatedDamageOnMapVisible: boolean = true;
     /** 戦闘結果予測のキャッシュ (マップ上の予測ダメージ描画と戦闘予測ウィンドウで共有) */
     private _estimatedBattleResultCache = new EstimatedBattleResultCache(1000);
+    /** 予測ダメージを減らすのに必要な攻撃力の増加量のキャッシュ */
+    private _requiredStrengthIncreaseCache = new EstimatedBattleResultCache<number>(1000);
+    /** マップ上の予測ダメージの計算を複数フレームに分割して進めるスケジューラ */
+    private _estimationJobScheduler = new EstimationJobScheduler();
     private _passwordWindow: PasswordWindow;
     private _wwaSave: WWASave;
 
@@ -3348,8 +3362,12 @@ export class WWA {
      */
     private _drawEstimatedDamages(cpParts: Coord, cpOffset: Coord, yLimit: number): void {
         if (cpParts === void 0 || !this._isEstimatedDamageOnMapVisible || this._wwaData.battleEstimateDisabled) {
+            // 表示しない間は計算中のジョブも不要
+            this._estimationJobScheduler.clear();
             return;
         }
+        const perfStart = performance.now(); // DEBUG(perf)
+        this._estimationJobScheduler.beginFrame();
         const playerStatus = this._player.getStatus();
         const xLeft = Math.max(0, cpParts.x - 1);
         const xRight = Math.min(this._wwaData.mapWidth - 1, cpParts.x + Consts.H_PARTS_NUM_IN_WINDOW);
@@ -3373,8 +3391,13 @@ export class WWA {
                 if (this._player.isFighting() && this._monster && coord.equals(this._monster.position)) {
                     continue;
                 }
-                const result = this.estimateBattleResultWithCache(playerStatus, this._createMonster(partsId, coord));
-                const label = formatEstimatedDamageLabel(result, playerStatus.energy);
+                const monster = this._createMonster(partsId, coord);
+                // 計算が終わっていない (結果が undefined) 間は "..." を表示する
+                const result = this._requestEstimatedBattleResult(playerStatus, monster);
+                const label = result !== undefined
+                    ? formatEstimatedDamageLabel(result, playerStatus.energy)
+                    : { text: ESTIMATING_TEXT, color: "#FFFFFF" };
+                const strengthIncrease = this._requestRequiredStrengthIncrease(playerStatus, monster);
                 let canvasX = Consts.CHIP_SIZE * (x - cpParts.x) - cpOffset.x;
                 let canvasY = Consts.CHIP_SIZE * (y - cpParts.y) - cpOffset.y;
                 if (attributes[Consts.ATR_MOVE] !== MoveType.STATIC) {
@@ -3385,8 +3408,19 @@ export class WWA {
                     }
                 }
                 this._cgManager.drawEstimatedDamage(label.text, label.color, canvasX, canvasY, yLimit);
+                this._cgManager.drawEstimatedDamage(
+                    strengthIncrease !== undefined ? formatStrengthIncrease(strengthIncrease) : ESTIMATING_TEXT,
+                    "#FFFFFF", canvasX, canvasY, yLimit, 1
+                );
             }
         }
+        // 未計算のものを、時間予算の範囲で少しずつ計算する (結果は次のフレーム以降に描画される)
+        this._estimationJobScheduler.run(ESTIMATION_BUDGET_MS_PER_FRAME);
+        // DEBUG(perf): 1 フレームの描画処理が 1ms を超えた場合のみ出力
+        const perfElapsed = performance.now() - perfStart; // DEBUG(perf)
+        if (perfElapsed > 1) { // DEBUG(perf)
+            console.log(`[perf] _drawEstimatedDamages: ${perfElapsed.toFixed(2)}ms (frame=${this._mainCallCounter})`); // DEBUG(perf)
+        } // DEBUG(perf)
     }
 
     private _drawEffect(): void {
@@ -5490,14 +5524,103 @@ export class WWA {
         return this._estimatedBattleResultCache.getOrCalculate(
             playerStatus,
             monster.status,
-            () => estimateBattleResult(
-                playerStatus,
-                monster,
-                (status: Status, monster: Monster) => this._player.calcBattleResultForPlayerTurn(status, monster.status, true),
-                (monster: Monster, status: Status) => this._player.calcBattleResultForEnemyTurn(monster.status, status, true),
-                this.isUsingDefaultDamageCalcFunction()
-            )
+            () => runToCompletion(this._createBattleEstimateIterator(playerStatus, monster))
         );
+    }
+
+    /**
+     * 中断・再開可能な戦闘結果予測を作ります。
+     * ダメージ計算関数が定義されていない場合は、シミュレーションせずに計算式で求めます。
+     */
+    private _createBattleEstimateIterator(playerStatus: Status, monster: Monster): EstimationIterator<EstimatedBattleResult> {
+        if (this.isUsingDefaultDamageCalcFunction()) {
+            const result = estimateBattleResultByDefaultFormula(playerStatus, monster.status);
+            return (function* () { return result; })();
+        }
+        return estimateBattleResultIterator(
+            playerStatus,
+            monster,
+            (status: Status, monster: Monster) => this._player.calcBattleResultForPlayerTurn(status, monster.status, true),
+            (monster: Monster, status: Status) => this._player.calcBattleResultForEnemyTurn(monster.status, status, true),
+            this.isUsingDefaultDamageCalcFunction()
+        );
+    }
+
+    /**
+     * 戦闘結果予測をキャッシュから取得します。
+     * キャッシュになければ計算ジョブを要求して undefined を返します (計算は複数フレームに分割して行われます)。
+     */
+    private _requestEstimatedBattleResult(playerStatus: Status, monster: Monster): EstimatedBattleResult | undefined {
+        const cached = this._estimatedBattleResultCache.get(playerStatus, monster.status);
+        if (cached !== undefined) {
+            return cached;
+        }
+        if (this.isUsingDefaultDamageCalcFunction()) {
+            // 計算式で一瞬で求まるので、ジョブにせずその場で計算する
+            const result = estimateBattleResultByDefaultFormula(playerStatus, monster.status);
+            this._estimatedBattleResultCache.set(playerStatus.clone(), monster.status.clone(), result);
+            return result;
+        }
+        const requestedPlayerStatus = playerStatus.clone();
+        const requestedMonster = monster.clone();
+        this._estimationJobScheduler.request(
+            "damage:" + EstimatedBattleResultCache.makeKey(requestedPlayerStatus, requestedMonster.status),
+            () => this._createBattleEstimateIterator(requestedPlayerStatus, requestedMonster),
+            (result: EstimatedBattleResult, stats: EstimationJobStats) => {
+                this._estimatedBattleResultCache.set(requestedPlayerStatus, requestedMonster.status, result);
+                console.log( // DEBUG(perf)
+                    `[perf] estimateBattleResult partsID=${requestedMonster.partsID}: busy=${stats.busyMs.toFixed(2)}ms, ` +
+                    `frames=${stats.frames}, steps=${stats.steps}, result=${JSON.stringify(result)}`
+                );
+            }
+        );
+        return undefined;
+    }
+
+    /**
+     * プレイヤーの攻撃力をいくつ上げると予測ダメージを減らせるかを、キャッシュから取得します。
+     * キャッシュになければ計算ジョブを要求して undefined を返します (計算は複数フレームに分割して行われます)。
+     */
+    private _requestRequiredStrengthIncrease(playerStatus: Status, monster: Monster): number | undefined {
+        const cached = this._requiredStrengthIncreaseCache.get(playerStatus, monster.status);
+        if (cached !== undefined) {
+            return cached;
+        }
+        if (this.isUsingDefaultDamageCalcFunction()) {
+            // 計算式で一瞬で求まるので、ジョブにせずその場で計算する
+            const increase = estimateRequiredStrengthIncreaseByDefaultFormula(playerStatus, monster.status);
+            this._requiredStrengthIncreaseCache.set(playerStatus.clone(), monster.status.clone(), increase);
+            return increase;
+        }
+        const requestedPlayerStatus = playerStatus.clone();
+        const requestedMonster = monster.clone();
+        const usingDefaultDamageFunction = this.isUsingDefaultDamageCalcFunction();
+        let simulationCount = 0; // DEBUG(perf)
+        this._estimationJobScheduler.request(
+            "increase:" + EstimatedBattleResultCache.makeKey(requestedPlayerStatus, requestedMonster.status),
+            () => estimateRequiredStrengthIncreaseIterator(
+                requestedPlayerStatus,
+                requestedMonster.status,
+                // 探索中の試行結果で共有キャッシュを埋め尽くさないよう、試行結果はキャッシュしない
+                // (ただし、増加量 0 の予測は予測ダメージとしてキャッシュ済みであればそれを使う)
+                (status: Status) => {
+                    simulationCount++; // DEBUG(perf)
+                    const cachedResult = this._estimatedBattleResultCache.get(status, requestedMonster.status);
+                    return cachedResult !== undefined
+                        ? (function* () { return cachedResult; })()
+                        : this._createBattleEstimateIterator(status, requestedMonster);
+                },
+                usingDefaultDamageFunction
+            ),
+            (increase: number, stats: EstimationJobStats) => {
+                this._requiredStrengthIncreaseCache.set(requestedPlayerStatus, requestedMonster.status, increase);
+                console.log( // DEBUG(perf)
+                    `[perf] estimateRequiredStrengthIncrease partsID=${requestedMonster.partsID}: busy=${stats.busyMs.toFixed(2)}ms, ` +
+                    `frames=${stats.frames}, steps=${stats.steps}, simulations=${simulationCount}, increase=${increase}`
+                );
+            }
+        );
+        return undefined;
     }
 
     public isUsingDefaultDamageCalcFunction(): boolean {
