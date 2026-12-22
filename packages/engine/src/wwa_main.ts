@@ -354,7 +354,7 @@ export class WWA {
 
         try {
             if (this._hasTitleImg) {
-                util.$id("unstable-version-warning").textContent = "この WWA Wing は [不安定版] です。";
+                util.$id("unstable-version-warning").textContent = "この WWA Wing は [超安定版] です。";
                 util.$id("version").textContent = "WWA Wing Ver." + VERSION_WWAJS;
             } else {
                 this._setLoadingMessage(ctxCover, 0);
@@ -2627,7 +2627,7 @@ export class WWA {
                     this._gamePadStore.buttonTrigger(GamePadState.BUTTON_INDEX_Y)) {
                     // コマンドのヘルプ 
                     this._displayHelp();
-                } else if (this._keyStore.checkHitKey(KeyCode.KEY_B)) {
+                } else if (this._keyStore.getKeyState(KeyCode.KEY_B) === KeyState.KEYDOWN) {
                     // 予測ダメージ表示の切り替え
                     this._isEstimatedDamageOnMapVisible = !this._isEstimatedDamageOnMapVisible;
                 } else if (this._keyStore.checkHitKey(KeyCode.KEY_F)) {
