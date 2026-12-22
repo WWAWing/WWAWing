@@ -1,6 +1,6 @@
 {
   "name": "@wwawing/common-interface",
-  "version": "4.0.33-mota-batle-estimate.based-on.4.0.32",
+  "version": "4.0.33-mota-batle-estimate.based-on.4.0.32.p.1",
   "description": "",
   "sideEffects": false,
   "main": "lib/index.js",
